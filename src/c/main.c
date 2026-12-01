@@ -1,676 +1,386 @@
+// Stock WheelLog watch UI, built on the pebble-wheellog package.
+// Up/Down: switch between the gauge and trip details. Select: horn.
+// Long Select: open WheelLog on the phone.
+
 #include <pebble.h>
-#include "display.h"
-#include "pebble_process_info.h"
-extern const PebbleProcessInfo __pbl_app_info;
+#include <pebble-wheellog/wheellog.h>
+#include "layout.h"
 
-static int KEY_SPEED = 0;
-static int KEY_BATTERY = 1;
-static int KEY_TEMPERATURE = 2;
-static int KEY_FAN_STATE = 3;
-static int KEY_BT_STATE = 4;
-static int KEY_VIBE_ALERT = 5;
-static int KEY_USE_MPH = 6;
-static int KEY_MAX_SPEED = 7;
-static int KEY_RIDE_TIME = 8;
-static int KEY_DISTANCE = 9;
-static int KEY_TOP_SPEED = 10;
-static int KEY_READY = 11;
+#define ANIMATION_INTERVAL_MS 30
 
-static int ALARM_SPEED = 0;
-static int ALARM_CURRENT = 1;
+typedef enum { ScreenGauge, ScreenDetails } Screen;
 
-static Window *window;
-static Layer *gui_layer;
-static Layer *details_layer;
-static Layer *incoming_layer;
-static Layer *outgoing_layer;
+static Window *s_window;
+static Layout s_layout;
+static GFont s_font_large, s_font_medium, s_font_small;
 
-static char unit_mph[4] = "mph";
-static char unit_kmh[5] = "km/h";
-static char unit_km[3] = "km";
-static char unit_mi[3] = "mi";
+static Layer *s_screen_layers[2];
+static Layer *s_arc_layer;
+static TextLayer *s_time_layer, *s_speed_layer, *s_unit_layer, *s_battery_layer, *s_temperature_layer;
+static TextLayer *s_ride_time_title, *s_ride_time_layer;
+static TextLayer *s_distance_title, *s_distance_layer;
+static TextLayer *s_top_speed_title, *s_top_speed_layer;
+static BitmapLayer *s_battery_icon_layer, *s_temperature_icon_layer, *s_wheel_icon_layer;
+static GBitmap *s_battery_icon, *s_temperature_icon, *s_wheel_icon;
+static uint32_t s_battery_icon_id, s_temperature_icon_id;
 
-static VibePattern vibe_speed = {
-	.durations = (uint32_t[]) { 300, 150, 300, 150, 500 },
-	.num_segments = 5,
-};
+static char s_time_text[8], s_speed_text[4], s_battery_text[5], s_temperature_text[6];
+static char s_ride_time_text[12], s_distance_text[16], s_top_speed_text[16];
 
-static VibePattern vibe_current = {
-	.durations = (uint32_t[]) { 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100 },
-	.num_segments = 11,
-};
+// Speed arc (degrees). Thresholds colour the arc as speed approaches max.
+static int s_arc_current_deg, s_arc_target_deg;
+static int s_arc_green_deg, s_arc_yellow_deg, s_arc_orange_deg, s_arc_red_deg;
+static AppTimer *s_arc_timer;
 
-// Persistant Storage Keys
-enum {
-	PS_MAX_SPEED,
-	PS_USE_MPH
-};
+// Screen slide transition
+static Screen s_displayed = ScreenGauge, s_incoming;
+static bool s_transitioning;
+static bool s_direction_up;
+static AppTimer *s_transition_timer;
 
-int speed = 1;
-int battery = 1;
-int temperature = 1;
-int fan_state = 1;
-int bt_state = 1;
-int ride_time = 1;
-int distance = 1;
-int top_speed = 1;
+// ---------------------------------------------------------------- arc
 
-int new_speed = 150;
-int new_battery = 50;
-int new_temperature = 35;
-int new_fan_state = 0;
-int new_bt_state = 0;
-int new_ride_time = 0;
-int new_distance = 0;
-int new_top_speed = 0;
-
-char charSpeed[3] = "";
-char charBattery[5] = "";
-char charTemperature[5] = "";
-char charRideTime[9] = "";
-char charDistance[9] = "";
-char charTopSpeed[10] = "";
-
-int max_speed;
-bool use_mph;
-
-enum screen {
-	gui,
-	details
-};
-
-enum direction {
-	up,
-	down
-};
-
-AppTimer *graphics_timer;
-AppTimer *transition_timer;
-
-int displayed_screen = gui;
-bool transitioning = false;
-int transition_direction;
-int incoming_screen;
-int outgoing_screen;
-
-int light_green_speed;
-int yellow_speed;
-int orange_speed;
-int red_speed;
-
-int angle_start_deg;
-int angle_end_deg;
-int angle_current_deg;
-int angle_target_deg;
-
-int angle_light_green_deg;
-int angle_yellow_deg;
-int angle_orange_deg;
-int angle_red_deg;
-
-int32_t angle_start;
-int32_t angle_end;
-int32_t angle_current;
-int32_t angle_increment;
-
-TextLayer *text_layer_time;
-TextLayer *text_layer_speed;
-TextLayer *text_layer_mph;
-TextLayer *text_layer_battery;
-TextLayer *text_layer_temperature;
-TextLayer *text_layer_ride_time;
-TextLayer *text_layer_distance;
-TextLayer *text_layer_top_speed;
-
-BitmapLayer *battery_bitmap_layer;
-BitmapLayer *temperature_bitmap_layer;
-BitmapLayer *bt_bitmap_layer;
-
-Layer *arc_layer;
-
-GBitmap *battery_bitmap;
-GBitmap *temperature_bitmap;
-GBitmap *bt_bitmap;
-
-int toMiles(int value) {
-	return (value*1000)/16093;
+static int speed_to_deg(int32_t kmh_x10, int32_t max_kmh) {
+  const int sweep = s_layout.angle_end_deg - s_layout.angle_start_deg;
+  int deg = s_layout.angle_start_deg + (int)((int64_t)kmh_x10 * sweep / (max_kmh * 10));
+  if (deg < s_layout.angle_start_deg) return s_layout.angle_start_deg;
+  if (deg > s_layout.angle_end_deg) return s_layout.angle_end_deg;
+  return deg;
 }
 
-void transition_callback(void *data) {
-	
-	if (!transitioning)
-		transitioning = true;
-	
-	GRect incoming_bounds = layer_get_bounds(incoming_layer);
-	GRect outgoing_bounds = layer_get_bounds(outgoing_layer);
-	
-	if (transition_direction == up) {
-		int transition_speed = (-incoming_bounds.origin.y) / 10;
-		if (transition_speed <= 0)
-			transition_speed = 1;
-		if (incoming_bounds.origin.y + transition_speed >= 0 || transition_speed == 0) {
-			incoming_bounds.origin.y = 0;
-			outgoing_bounds.origin.y = 0 - outgoing_bounds.size.h+1;
-		} else {
-			incoming_bounds.origin.y += transition_speed;
-			outgoing_bounds.origin.y += transition_speed;
-		}
-	} else {
-		int transition_speed = incoming_bounds.origin.y / 10;
-		if (transition_speed <= 0)
-			transition_speed = 1;
-		
-		if (incoming_bounds.origin.y - transition_speed <= 0) {
-			incoming_bounds.origin.y = 0;
-			outgoing_bounds.origin.y = 0 - outgoing_bounds.size.h;
-		} else {
-			incoming_bounds.origin.y -= transition_speed;
-			outgoing_bounds.origin.y -= transition_speed;
-		}
-	}
-	
-	layer_set_bounds(incoming_layer, incoming_bounds);
-	layer_set_bounds(outgoing_layer, outgoing_bounds);
-	
-	if (incoming_bounds.origin.y == 0) {
-		displayed_screen = incoming_screen;
-		transitioning = false;
-	} else
-		transition_timer = app_timer_register(30, (AppTimerCallback) transition_callback, NULL);
+static void update_arc_thresholds(int32_t max_kmh) {
+  const int32_t max = max_kmh * 10, half = max / 2, step = max / 12;
+  s_arc_green_deg = speed_to_deg(half, max_kmh);
+  s_arc_yellow_deg = speed_to_deg(half + step * 2, max_kmh);
+  s_arc_orange_deg = speed_to_deg(half + step * 4, max_kmh);
+  s_arc_red_deg = speed_to_deg(half + step * 5, max_kmh);
 }
 
-
-void refresh_arc_callback(void *data) {
-
-	int increment = 1;
-	
-	if (angle_current_deg < angle_target_deg && angle_target_deg-angle_current_deg >= 2) {
-		increment = (angle_target_deg-angle_current_deg) / 2;
-		angle_current_deg += increment > 8 ? 8 : increment;
-	} else if (angle_current_deg > angle_target_deg && angle_current_deg-angle_target_deg >= 2) {
-		increment = (angle_current_deg-angle_target_deg) / 2;
-		angle_current_deg -= increment > 8 ? 8 : increment;
-	} else {
-		angle_current_deg = angle_target_deg;
-	}
-
-	angle_current = DEG_TO_TRIGANGLE(angle_current_deg);
-	
-	layer_mark_dirty(arc_layer);
+static void arc_step(void *unused) {
+  s_arc_timer = NULL;
+  const int diff = s_arc_target_deg - s_arc_current_deg;
+  const int magnitude = diff < 0 ? -diff : diff;
+  if (magnitude < 2) {
+    s_arc_current_deg = s_arc_target_deg;
+  } else {
+    const int step = magnitude / 2 > 8 ? 8 : magnitude / 2;
+    s_arc_current_deg += diff < 0 ? -step : step;
+  }
+  layer_mark_dirty(s_arc_layer);
 }
 
-void update_arc(int speed) {
-  angle_target_deg = ((speed*angle_increment)/100)+angle_start_deg;
+static void arc_update_proc(Layer *layer, GContext *ctx) {
+  const GRect outer = layer_get_bounds(layer);
+  const GRect inner = grect_inset(outer, GEdgeInsets(4));
+  const int32_t start = DEG_TO_TRIGANGLE(s_layout.angle_start_deg);
+  const int32_t current = DEG_TO_TRIGANGLE(s_arc_current_deg);
+  const int32_t end = DEG_TO_TRIGANGLE(s_layout.angle_end_deg);
 
-	if (angle_target_deg < angle_start_deg)
-		angle_target_deg = angle_start_deg;
-	else if (angle_target_deg > angle_end_deg)
-		angle_target_deg = angle_end_deg;
+  GColor color = COLOR_FALLBACK(GColorMediumSpringGreen, GColorWhite);
+#ifdef PBL_COLOR
+  if (s_arc_current_deg > s_arc_red_deg) color = GColorRed;
+  else if (s_arc_current_deg > s_arc_orange_deg) color = GColorOrange;
+  else if (s_arc_current_deg > s_arc_yellow_deg) color = GColorChromeYellow;
+  else if (s_arc_current_deg > s_arc_green_deg) color = GColorSpringBud;
+#endif
+  graphics_context_set_fill_color(ctx, color);
+  graphics_fill_radial(ctx, outer, GOvalScaleModeFitCircle, 10, start, current);
+  graphics_context_set_fill_color(ctx, GColorLightGray);
+  graphics_fill_radial(ctx, inner, GOvalScaleModeFitCircle, 2, current, end);
 
-	refresh_arc_callback(NULL);
+  if (s_arc_current_deg != s_arc_target_deg && !s_arc_timer) {
+    s_arc_timer = app_timer_register(ANIMATION_INTERVAL_MS, arc_step, NULL);
+  }
 }
 
-static void update_arcs(Layer *layer, GContext *ctx) {	
-	GRect inner_bounds = layer_get_bounds(layer);
-	GRect outer_bounds = layer_get_bounds(layer);
-	
-	inner_bounds.origin.x += 4;
-	inner_bounds.origin.y += 4;
-	inner_bounds.size.h -= 8;
-	inner_bounds.size.w -= 8;
+// ---------------------------------------------------------------- data
 
-  #ifdef PBL_COLOR
-	if (angle_current_deg > angle_red_deg)
-		graphics_context_set_fill_color(ctx, GColorRed);
-	else if (angle_current_deg > angle_orange_deg)
-		graphics_context_set_fill_color(ctx, GColorOrange);
-	else if (angle_current_deg > angle_yellow_deg)
-		graphics_context_set_fill_color(ctx, GColorChromeYellow);
-	else if (angle_current_deg > angle_light_green_deg) 
-		graphics_context_set_fill_color(ctx, GColorSpringBud);
-	else
-  #endif
-	graphics_context_set_fill_color(ctx, COLOR_FALLBACK(GColorMediumSpringGreen, GColorWhite));
-	
-	graphics_fill_radial(ctx, outer_bounds, GOvalScaleModeFitCircle, 10, angle_start, angle_current);
-	
-	graphics_context_set_fill_color(ctx, GColorLightGray);
-	graphics_fill_radial(ctx, inner_bounds, GOvalScaleModeFitCircle, 2, angle_current, angle_end);
-		
-	if (angle_current_deg != angle_target_deg)
-		graphics_timer = app_timer_register(30, (AppTimerCallback) refresh_arc_callback, NULL);
+static void set_icon(BitmapLayer *layer, GBitmap **bitmap, uint32_t *current_id, uint32_t id) {
+  if (*current_id == id) return;
+  gbitmap_destroy(*bitmap);
+  *bitmap = gbitmap_create_with_resource(id);
+  *current_id = id;
+  bitmap_layer_set_bitmap(layer, *bitmap);
 }
 
-void update_angles(int max_speed) {
-	// All speeds are in KPH
-	// To keep speeds as integers they are
-	// multiplied by a factor of 10.  e.g. 24.5 KPH == 245
-	angle_increment = ((angle_end_deg-angle_start_deg)*100)/max_speed;
-	
-	light_green_speed = max_speed / 2;
-	yellow_speed = light_green_speed + (max_speed / 12)*2;
-	orange_speed = light_green_speed + (max_speed / 12)*4;
-	red_speed = light_green_speed + (max_speed / 12)*5;
-	
-	angle_light_green_deg = ((light_green_speed*angle_increment)/100)+angle_start_deg;
-	angle_yellow_deg = ((yellow_speed*angle_increment)/100)+angle_start_deg;
-	angle_orange_deg = ((orange_speed*angle_increment)/100)+angle_start_deg;
-	angle_red_deg = ((red_speed*angle_increment)/100)+angle_start_deg;
+static uint32_t battery_icon_for(int32_t percent) {
+  if (percent > 90) return RESOURCE_ID_IMAGE_BATTERY_100;
+  if (percent > 80) return RESOURCE_ID_IMAGE_BATTERY_90;
+  if (percent > 70) return RESOURCE_ID_IMAGE_BATTERY_80;
+  if (percent > 60) return RESOURCE_ID_IMAGE_BATTERY_70;
+  if (percent > 50) return RESOURCE_ID_IMAGE_BATTERY_60;
+  if (percent > 40) return RESOURCE_ID_IMAGE_BATTERY_50;
+  if (percent > 30) return RESOURCE_ID_IMAGE_BATTERY_40;
+  if (percent > 20) return RESOURCE_ID_IMAGE_BATTERY_30;
+  if (percent > 15) return RESOURCE_ID_IMAGE_BATTERY_20;
+  return RESOURCE_ID_IMAGE_BATTERY_15;
 }
 
-static void send(int key, int value) {
-  DictionaryIterator *iter;
-  app_message_outbox_begin(&iter);
+static void show_data(const WheelLogData *d, uint32_t changed) {
+  const bool mph = d->use_mph;
+  const bool units = changed & WheelLogFieldUseMph;
 
-  dict_write_int(iter, key, &value, sizeof(int), true);
-
-  app_message_outbox_send();
+  if (changed & WheelLogFieldMaxSpeed) {
+    update_arc_thresholds(d->max_speed);
+  }
+  if (changed & (WheelLogFieldSpeed | WheelLogFieldMaxSpeed) || units) {
+    if (d->valid & WheelLogFieldSpeed) {
+      int shown = wheellog_to_display_units(d->speed, mph) / 10;
+      shown = shown < 0 ? 0 : shown > 999 ? 999 : shown;
+      snprintf(s_speed_text, sizeof(s_speed_text), "%02d", shown);
+    } else {
+      strcpy(s_speed_text, "--");
+    }
+    text_layer_set_text(s_speed_layer, s_speed_text);
+    s_arc_target_deg = speed_to_deg(d->speed, d->max_speed);
+    layer_mark_dirty(s_arc_layer);  // the update proc animates towards the target
+  }
+  if (units) {
+    text_layer_set_text(s_unit_layer, wheellog_speed_unit(mph));
+  }
+  if (changed & WheelLogFieldBattery) {
+    if (d->valid & WheelLogFieldBattery) {
+      snprintf(s_battery_text, sizeof(s_battery_text), "%d%%", (int)d->battery);
+    } else {
+      strcpy(s_battery_text, "--");
+    }
+    text_layer_set_text(s_battery_layer, s_battery_text);
+    set_icon(s_battery_icon_layer, &s_battery_icon, &s_battery_icon_id, battery_icon_for(d->battery));
+  }
+  if (changed & WheelLogFieldTemperature) {
+    if (d->valid & WheelLogFieldTemperature) {
+      snprintf(s_temperature_text, sizeof(s_temperature_text), "%dC", (int)d->temperature);
+    } else {
+      strcpy(s_temperature_text, "--");
+    }
+    text_layer_set_text(s_temperature_layer, s_temperature_text);
+  }
+  if (changed & WheelLogFieldFan) {
+    set_icon(s_temperature_icon_layer, &s_temperature_icon, &s_temperature_icon_id,
+             d->fan_on ? RESOURCE_ID_IMAGE_TEMP_RED : RESOURCE_ID_IMAGE_TEMP);
+  }
+  if (changed & WheelLogFieldWheelConnected) {
+    layer_set_hidden(bitmap_layer_get_layer(s_wheel_icon_layer), d->wheel_connected);
+  }
+  if (changed & WheelLogFieldRideTime) {
+    text_layer_set_text(s_ride_time_layer, wheellog_format_duration(s_ride_time_text, sizeof(s_ride_time_text), d->ride_time));
+  }
+  if (d->valid & WheelLogFieldDistance && (changed & WheelLogFieldDistance || units)) {
+    char unit[6];
+    snprintf(unit, sizeof(unit), " %s", wheellog_distance_unit(mph));
+    wheellog_format_x10(s_distance_text, sizeof(s_distance_text), wheellog_to_display_units(d->distance, mph), unit);
+    text_layer_set_text(s_distance_layer, s_distance_text);
+  }
+  if (d->valid & WheelLogFieldTopSpeed && (changed & WheelLogFieldTopSpeed || units)) {
+    char unit[6];
+    snprintf(unit, sizeof(unit), " %s", wheellog_speed_unit(mph));
+    wheellog_format_x10(s_top_speed_text, sizeof(s_top_speed_text), wheellog_to_display_units(d->top_speed, mph), unit);
+    text_layer_set_text(s_top_speed_layer, s_top_speed_text);
+  }
 }
 
-static void send_ready() {
-	int version = (__pbl_app_info.process_version.major * 100) + __pbl_app_info.process_version.minor;
-	send(KEY_READY, version);
+static void data_changed(const WheelLogData *data, uint32_t changed, void *context) {
+  show_data(data, changed);
 }
 
-static void update_display() {
-	
-	if (new_speed != speed) {
-		speed = new_speed;
+// ---------------------------------------------------------------- screens
 
-		if (use_mph)
-			snprintf(charSpeed, 3, "%02d", toMiles(speed)); // Avoid floating point calculations on Pebble!
-		else
-			snprintf(charSpeed, 3, "%02d", speed/10);
+static void transition_step(void *unused) {
+  s_transition_timer = NULL;
+  Layer *incoming = s_screen_layers[s_incoming];
+  Layer *outgoing = s_screen_layers[!s_incoming];
+  GRect in = layer_get_bounds(incoming);
+  GRect out = layer_get_bounds(outgoing);
 
-		text_layer_set_text(text_layer_speed, charSpeed);
+  int step = (in.origin.y < 0 ? -in.origin.y : in.origin.y) / 10;
+  if (step <= 0) step = 1;
 
-    	update_arc(speed);
-	}
+  if (s_direction_up) {
+    if (in.origin.y + step >= 0) {
+      in.origin.y = 0;
+      out.origin.y = -out.size.h;
+    } else {
+      in.origin.y += step;
+      out.origin.y += step;
+    }
+  } else {
+    if (in.origin.y - step <= 0) {
+      in.origin.y = 0;
+      out.origin.y = -out.size.h;
+    } else {
+      in.origin.y -= step;
+      out.origin.y -= step;
+    }
+  }
+  layer_set_bounds(incoming, in);
+  layer_set_bounds(outgoing, out);
 
-	if (new_battery != battery) {
-		if (new_battery > 100)
-			new_battery = 100;
-		else if (new_battery < 0)
-			new_battery = 0;
-
-		battery = new_battery;
-		snprintf(charBattery, 5, "%d%%", battery);
-		text_layer_set_text(text_layer_battery, charBattery);
-		
-		gbitmap_destroy(battery_bitmap);
-
-		if (battery > 90)
-			battery_bitmap = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BATTERY_100);
-		else if (battery > 80)
-			battery_bitmap = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BATTERY_90);
-		else if (battery > 70)
-			battery_bitmap = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BATTERY_80);
-		else if (battery > 60)
-			battery_bitmap = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BATTERY_70);
-		else if (battery > 50)
-			battery_bitmap = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BATTERY_60);
-		else if (battery > 40)
-			battery_bitmap = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BATTERY_50);
-		else if (battery > 30)
-			battery_bitmap = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BATTERY_40);
-		else if (battery > 20)
-			battery_bitmap = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BATTERY_30);
-		else if (battery > 15)
-			battery_bitmap = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BATTERY_20);
-		else
-			battery_bitmap = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BATTERY_15);
-			
-		bitmap_layer_set_compositing_mode(battery_bitmap_layer, GCompOpSet);
-		bitmap_layer_set_bitmap(battery_bitmap_layer, battery_bitmap);
-	}
-	
-	if (new_temperature != temperature) {
-		temperature = new_temperature;
-		snprintf(charTemperature, 5, "%dC", temperature);
-		text_layer_set_text(text_layer_temperature, charTemperature);
-	}
-	
-	if (fan_state != new_fan_state) {
-		fan_state = new_fan_state;
-		gbitmap_destroy(temperature_bitmap);
-		if (fan_state > 0)
-			temperature_bitmap = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_TEMP_RED);
-		else
-			temperature_bitmap = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_TEMP);
-		
-		bitmap_layer_set_compositing_mode(temperature_bitmap_layer, GCompOpSet);
-		bitmap_layer_set_bitmap(temperature_bitmap_layer, temperature_bitmap);
-	}
-	
-	if (bt_state != new_bt_state) {
-		bt_state = new_bt_state;
-
-		if (bt_state > 0)
-			layer_set_hidden(bitmap_layer_get_layer(bt_bitmap_layer), true);
-		else
-			layer_set_hidden(bitmap_layer_get_layer(bt_bitmap_layer), false);
-	}
-	
-	if (new_ride_time != ride_time) {
-		ride_time = new_ride_time;
-		int seconds = ride_time;
-		int hours = seconds / (60 * 60);
-		seconds -= hours * (60 * 60);
-		int minutes = seconds / 60;
-		seconds -= minutes * 60;
-		
-		snprintf(charRideTime, 9, "%02d:%02d:%02d", hours, minutes, seconds);
-		text_layer_set_text(text_layer_ride_time, charRideTime);
-	}
-	
-	if (new_distance != distance) {
-		distance = new_distance;
-		int value = distance;
-		if (use_mph)
-			value = toMiles(value*10);
-		snprintf(charDistance, 9, "%d.%d %s", value/10, value%10, use_mph ? unit_mi : unit_km);
-		text_layer_set_text(text_layer_distance, charDistance);
-	}
-	
-	if (new_top_speed != top_speed) {
-		top_speed = new_top_speed;
-		int value = top_speed;
-		if (use_mph)
-			value = toMiles(value*10);
-		snprintf(charTopSpeed, 10, "%d.%d %s", value/10, value%10, use_mph ? unit_mph : unit_kmh);
-		text_layer_set_text(text_layer_top_speed, charTopSpeed);
-	}
+  if (in.origin.y == 0) {
+    s_displayed = s_incoming;
+    s_transitioning = false;
+  } else {
+    s_transition_timer = app_timer_register(ANIMATION_INTERVAL_MS, transition_step, NULL);
+  }
 }
 
-static void received_handler(DictionaryIterator *iter, void *context) {	
-// 	Tuple *t = dict_read_first(iter);
-// 	int a = t->key;
-// 	int b = MESSAGE_KEY_vibe_alert;
-//     APP_LOG(APP_LOG_LEVEL_INFO, "Key is %d", a);
-// 	    APP_LOG(APP_LOG_LEVEL_INFO, "Expecting %d", b);
-
-	Tuple *speed_tuple = dict_find(iter, KEY_SPEED);
-	Tuple *temperature_tuple = dict_find(iter, KEY_TEMPERATURE);
-	Tuple *battery_tuple = dict_find(iter, KEY_BATTERY);
-	Tuple *fan_state_tuple = dict_find(iter, KEY_FAN_STATE);
-	Tuple *bt_state_tuple = dict_find(iter, KEY_BT_STATE);
-	Tuple *use_mph_tuple = dict_find(iter, KEY_USE_MPH);
-	Tuple *max_speed_tuple = dict_find(iter, KEY_MAX_SPEED);
-	Tuple *vibe_alert_tuple = dict_find(iter, KEY_VIBE_ALERT);
-	Tuple *ride_time_tuple = dict_find(iter, KEY_RIDE_TIME);
-	Tuple *distance_tuple = dict_find(iter, KEY_DISTANCE);
-	Tuple *top_speed_tuple = dict_find(iter, KEY_TOP_SPEED);
-	Tuple *ready_tuple = dict_find(iter, KEY_READY);
-	
-	if (ready_tuple)
-		send(MESSAGE_KEY_displayed_screen, displayed_screen);
-
-	if (speed_tuple)
-		new_speed = speed_tuple->value->int32;
-	
-	if (temperature_tuple)
-		new_temperature = temperature_tuple->value->int32;
-	
-	if (battery_tuple)
-		new_battery = battery_tuple->value->int32;
-	
-	if (fan_state_tuple)
-		new_fan_state = fan_state_tuple->value->int32;
-	
-	if (bt_state_tuple)
-		new_bt_state = bt_state_tuple->value->int32;
-	
-	if (max_speed_tuple) {
-		max_speed = max_speed_tuple->value->int32 * 10;
-		persist_write_int(PS_MAX_SPEED, max_speed);
-		new_speed = speed;
-		speed = 0;
-		update_angles(max_speed);
-	}
-
-	if (use_mph_tuple) {
-		use_mph = use_mph_tuple->value->int32 == 1;
-		persist_write_bool(PS_USE_MPH, use_mph);
-
-		distance = -1;
-		top_speed = -1;
-
-		if (use_mph)
-			text_layer_set_text(text_layer_mph, unit_mph);
-		else
-			text_layer_set_text(text_layer_mph, unit_kmh);	
-	}
-	
-	if (vibe_alert_tuple) {
-		int vibe_type = vibe_alert_tuple->value->int32;
-
-		if (vibe_type == ALARM_SPEED) // Speed alarm
-			vibes_enqueue_custom_pattern(vibe_speed);
-		else if (vibe_type == ALARM_CURRENT) // Current Alarm
-			vibes_enqueue_custom_pattern(vibe_current);
-	}
-	
-	if (ride_time_tuple)
-		new_ride_time = ride_time_tuple->value->int32;
-	
-	if (distance_tuple)
-		new_distance = distance_tuple->value->int32;
-
-	if (top_speed_tuple)
-		new_top_speed = top_speed_tuple->value->int32;
-	
-	update_display();
+static void slide(bool up) {
+  if (s_transitioning) {
+    if (s_direction_up == up) return;
+    s_incoming = !s_incoming;  // reverse mid-flight
+  } else {
+    s_incoming = !s_displayed;
+    Layer *incoming = s_screen_layers[s_incoming];
+    GRect bounds = layer_get_bounds(incoming);
+    bounds.origin.y = up ? -bounds.size.h : bounds.size.h + 1;
+    layer_set_bounds(incoming, bounds);
+    s_transitioning = true;
+  }
+  s_direction_up = up;
+  wheellog_set_data_set(s_incoming == ScreenGauge ? WheelLogDataSetLive : WheelLogDataSetTrip);
+  if (!s_transition_timer) transition_step(NULL);
 }
 
-static void start_transition() {
-	if (!transitioning) {
-		Layer *layer;
-		if (displayed_screen == gui) {
-			layer = details_layer;
-		} else
-			layer = gui_layer;
-	
-		GRect layer_bounds = layer_get_bounds(layer);
-		
-		if (transition_direction == down)
-			layer_bounds.origin.y = layer_bounds.size.h+1;
-		else
-			layer_bounds.origin.y = 0 - layer_bounds.size.h;
+static void up_click(ClickRecognizerRef recognizer, void *context) { slide(true); }
+static void down_click(ClickRecognizerRef recognizer, void *context) { slide(false); }
+static void select_click(ClickRecognizerRef recognizer, void *context) { wheellog_play_horn(); }
 
-
-		layer_set_bounds(layer, layer_bounds);
-		
-		if (displayed_screen == gui) {
-			incoming_screen = details;
-			outgoing_screen = gui;
-			outgoing_layer = gui_layer;
-			incoming_layer = details_layer;
-		} else {
-			incoming_screen = gui;
-			outgoing_screen = details;
-			outgoing_layer = details_layer;
-			incoming_layer = gui_layer;
-		}
-		transition_callback(NULL);
-	} else {
-		Layer *temp_layer = outgoing_layer;
-		int temp = outgoing_screen;
-		outgoing_screen = incoming_screen;
-		incoming_screen = temp;
-		outgoing_layer = incoming_layer;
-		incoming_layer = temp_layer;
-	}
-	send(MESSAGE_KEY_displayed_screen, incoming_screen);
-}
-
-static void up_click_handler(ClickRecognizerRef recognizer, void *context) {
-	if (transitioning && transition_direction == up)
-		return;
-	transition_direction = up;
-	start_transition();
-}
-
-static void select_click_handler(ClickRecognizerRef recognizer, void *context) {
-	send(MESSAGE_KEY_play_horn, 0);
-}
-
-static void long_select_click_handler(ClickRecognizerRef recognizer, void *context) {
-	// Lauch the Android companion app
-	send(MESSAGE_KEY_start_app, 0);
-	vibes_short_pulse();
-}
-
-static void down_click_handler(ClickRecognizerRef recognizer, void *context) {
-	if (transitioning && transition_direction == down)
-		return;
-	transition_direction = down;
-	start_transition();
+static void select_long_click(ClickRecognizerRef recognizer, void *context) {
+  wheellog_launch_phone_app();
+  vibes_short_pulse();
 }
 
 static void click_config_provider(void *context) {
-	window_single_click_subscribe(BUTTON_ID_UP, up_click_handler);
-	window_single_click_subscribe(BUTTON_ID_SELECT, select_click_handler);
-	window_single_click_subscribe(BUTTON_ID_DOWN, down_click_handler);
-	
-	window_long_click_subscribe(BUTTON_ID_SELECT, 1000, long_select_click_handler, NULL);
+  window_single_click_subscribe(BUTTON_ID_UP, up_click);
+  window_single_click_subscribe(BUTTON_ID_DOWN, down_click);
+  window_single_click_subscribe(BUTTON_ID_SELECT, select_click);
+  window_long_click_subscribe(BUTTON_ID_SELECT, 1000, select_long_click, NULL);
 }
 
-static void update_time() {
-  // Get a tm structure
-  time_t temp = time(NULL);
-  struct tm *tick_time = localtime(&temp);
+// ---------------------------------------------------------------- clock
 
-  // Write the current hours and minutes into a buffer
-  static char s_buffer[8];
-  strftime(s_buffer, sizeof(s_buffer), clock_is_24h_style() ?
-                                          "%H:%M" : "%I:%M", tick_time);
-
-  // Display this time on the TextLayer
-  text_layer_set_text(text_layer_time, s_buffer);
+static void update_time(struct tm *tick_time, TimeUnits changed) {
+  strftime(s_time_text, sizeof(s_time_text), clock_is_24h_style() ? "%H:%M" : "%I:%M", tick_time);
+  text_layer_set_text(s_time_layer, s_time_text);
 }
 
-static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
-	update_time();
+// ---------------------------------------------------------------- window
+
+static TextLayer *add_text(Layer *parent, GRect frame, GFont font, GColor color, const char *text) {
+  TextLayer *layer = text_layer_create(frame);
+  text_layer_set_font(layer, font);
+  text_layer_set_background_color(layer, GColorClear);
+  text_layer_set_text_color(layer, color);
+  text_layer_set_text_alignment(layer, GTextAlignmentCenter);
+  if (text) text_layer_set_text(layer, text);
+  layer_add_child(parent, text_layer_get_layer(layer));
+  return layer;
 }
 
-void load_persistent_data() {
-	max_speed = persist_exists(PS_MAX_SPEED) ? persist_read_int(PS_MAX_SPEED) : 300;
-	use_mph = persist_exists(PS_USE_MPH) ? persist_read_bool(PS_USE_MPH) : false;
+static BitmapLayer *add_bitmap(Layer *parent, GRect frame) {
+  BitmapLayer *layer = bitmap_layer_create(frame);
+  bitmap_layer_set_alignment(layer, GAlignCenter);
+  bitmap_layer_set_compositing_mode(layer, GCompOpSet);
+  layer_add_child(parent, bitmap_layer_get_layer(layer));
+  return layer;
 }
 
-void handle_init(void) {
-	
-	window = window_create();
-	Layer *window_layer = window_get_root_layer(window);
-	GRect window_bounds = layer_get_bounds(window_layer);
+static void window_load(Window *window) {
+  Layer *root = window_get_root_layer(window);
+  const GRect bounds = layer_get_bounds(root);
+  const Layout *l = &s_layout;
+  s_layout = layout_for(bounds);
 
-	set_angles(&angle_start_deg, &angle_end_deg);
-	
-	angle_start = DEG_TO_TRIGANGLE(angle_start_deg);
-	angle_end = DEG_TO_TRIGANGLE(angle_end_deg);
-	angle_current = angle_start;
-	angle_current_deg = angle_start_deg;
-	
-	load_persistent_data();
-	update_angles(max_speed);
-	
-	draw_display(&window, &gui_layer, &details_layer, &text_layer_time, &text_layer_speed, &text_layer_mph, &text_layer_battery, &text_layer_temperature,
-				 &battery_bitmap_layer, &temperature_bitmap_layer, &bt_bitmap_layer, &arc_layer,
-				 &text_layer_ride_time, &text_layer_distance, &text_layer_top_speed);
-	
-	text_layer_set_text_alignment(text_layer_time, GTextAlignmentCenter);
-	text_layer_set_background_color(text_layer_time, GColorClear);
-	text_layer_set_text_color(text_layer_time, GColorWhite);
-	
-	text_layer_set_text_alignment(text_layer_speed, GTextAlignmentCenter);
-	text_layer_set_background_color(text_layer_speed, GColorClear);
-	text_layer_set_text_color(text_layer_speed, GColorWhite);
+  s_font_large = fonts_load_custom_font(resource_get_handle(l->font_large));
+  s_font_medium = fonts_load_custom_font(resource_get_handle(l->font_medium));
+  s_font_small = fonts_load_custom_font(resource_get_handle(l->font_small));
 
-	text_layer_set_text_alignment(text_layer_mph, GTextAlignmentCenter);
-	text_layer_set_background_color(text_layer_mph, GColorClear);
-	text_layer_set_text_color(text_layer_mph, GColorWhite);
-	
-	if (use_mph)
- 		text_layer_set_text(text_layer_mph, unit_mph);
-	else
-		text_layer_set_text(text_layer_mph, unit_kmh);
+  // Gauge screen
+  Layer *gauge = s_screen_layers[ScreenGauge] = layer_create(bounds);
+  s_time_layer = add_text(gauge, l->time, s_font_small, GColorWhite, NULL);
+  s_arc_layer = layer_create(l->arc);
+  layer_set_update_proc(s_arc_layer, arc_update_proc);
+  layer_add_child(gauge, s_arc_layer);
+  s_speed_layer = add_text(gauge, l->speed, s_font_large, GColorWhite, NULL);
+  s_unit_layer = add_text(gauge, l->unit, s_font_medium, GColorWhite, NULL);
+  s_battery_layer = add_text(gauge, l->battery, s_font_medium, GColorWhite, NULL);
+  s_temperature_layer = add_text(gauge, l->temperature, s_font_medium, GColorWhite, NULL);
+  s_temperature_icon_layer = add_bitmap(gauge, l->temperature_icon);
+  s_battery_icon_layer = add_bitmap(gauge, l->battery_icon);
+  s_wheel_icon_layer = add_bitmap(gauge, l->wheel_disconnected_icon);
+  s_wheel_icon = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BLUETOOTH_DISCONNECTED);
+  bitmap_layer_set_bitmap(s_wheel_icon_layer, s_wheel_icon);
+  layer_add_child(root, gauge);
 
-	
-	text_layer_set_text_alignment(text_layer_battery, GTextAlignmentCenter);
-	text_layer_set_background_color(text_layer_battery, GColorClear);
-	text_layer_set_text_color(text_layer_battery, GColorWhite);
+  // Details screen, parked above the window
+  Layer *details = s_screen_layers[ScreenDetails] = layer_create(bounds);
+  s_ride_time_title = add_text(details, l->ride_time_title, s_font_medium, GColorWhite, "RIDE TIME");
+  s_ride_time_layer = add_text(details, l->ride_time, s_font_medium, GColorLightGray, NULL);
+  s_distance_title = add_text(details, l->distance_title, s_font_medium, GColorWhite, "DISTANCE");
+  s_distance_layer = add_text(details, l->distance, s_font_medium, GColorLightGray, NULL);
+  s_top_speed_title = add_text(details, l->top_speed_title, s_font_medium, GColorWhite, "TOP SPEED");
+  s_top_speed_layer = add_text(details, l->top_speed, s_font_medium, GColorLightGray, NULL);
+  GRect parked = bounds;
+  parked.origin.y = -bounds.size.h;
+  layer_set_bounds(details, parked);
+  layer_add_child(root, details);
 
-	text_layer_set_text_alignment(text_layer_temperature, GTextAlignmentCenter);
-	text_layer_set_background_color(text_layer_temperature, GColorClear);
-	text_layer_set_text_color(text_layer_temperature, GColorWhite);
-	
-	bt_bitmap = gbitmap_create_with_resource(RESOURCE_ID_IMAGE_BLUETOOTH_DISCONNECTED);
-	bitmap_layer_set_compositing_mode(bt_bitmap_layer, GCompOpSet);
-	bitmap_layer_set_bitmap(bt_bitmap_layer, bt_bitmap);
+  s_arc_current_deg = s_arc_target_deg = l->angle_start_deg;
 
-	layer_set_update_proc(arc_layer, update_arcs);
+  // Paint everything we know, including persisted settings.
+  const WheelLogData *data = wheellog_get_data();
+  show_data(data, data->valid | WHEELLOG_FIELDS_LIVE);
 
-	layer_add_child(gui_layer, text_layer_get_layer(text_layer_time));
-	layer_add_child(gui_layer, arc_layer);
-	layer_add_child(gui_layer, text_layer_get_layer(text_layer_speed));
-	layer_add_child(gui_layer, text_layer_get_layer(text_layer_mph));
-	layer_add_child(gui_layer, text_layer_get_layer(text_layer_battery));
-	layer_add_child(gui_layer, text_layer_get_layer(text_layer_temperature));
-	layer_add_child(gui_layer, bitmap_layer_get_layer(temperature_bitmap_layer));
-	layer_add_child(gui_layer, bitmap_layer_get_layer(battery_bitmap_layer));
-	layer_add_child(gui_layer, bitmap_layer_get_layer(bt_bitmap_layer));
-	layer_add_child(window_layer, gui_layer);
-	
-	GRect details_bounds = layer_get_bounds(details_layer);
-	details_bounds.origin.y -= window_bounds.size.h;
-	layer_set_bounds(details_layer, details_bounds);
-	
-	layer_add_child(window_layer, details_layer);
-	
-	window_set_background_color(window, GColorBlack);
-	window_stack_push(window, true);
-	
-	window_set_click_config_provider(window, click_config_provider);
-	
-	const int inbox_size = 128;
-	const int outbox_size = 128;
-	app_message_open(inbox_size, outbox_size);
-	app_message_register_inbox_received(received_handler);
-	
-	update_display();
-	update_time();
-	send_ready();
-	tick_timer_service_subscribe(MINUTE_UNIT, tick_handler);
+  time_t now = time(NULL);
+  update_time(localtime(&now), MINUTE_UNIT);
 }
 
-void handle_deinit(void) {
-	tick_timer_service_unsubscribe();
-	text_layer_destroy(text_layer_time);
-	text_layer_destroy(text_layer_speed);
-	text_layer_destroy(text_layer_mph);
-	text_layer_destroy(text_layer_temperature);
-	text_layer_destroy(text_layer_battery);
-	text_layer_destroy(text_layer_ride_time);
-	text_layer_destroy(text_layer_distance);
-	text_layer_destroy(text_layer_top_speed);
-	bitmap_layer_destroy(battery_bitmap_layer);
-	bitmap_layer_destroy(temperature_bitmap_layer);
-	bitmap_layer_destroy(bt_bitmap_layer);
-	layer_destroy(arc_layer);
-	layer_destroy(gui_layer);
-	layer_destroy(details_layer);
-	
-	destroy_display();
+static void window_unload(Window *window) {
+  if (s_arc_timer) app_timer_cancel(s_arc_timer);
+  if (s_transition_timer) app_timer_cancel(s_transition_timer);
+  s_arc_timer = s_transition_timer = NULL;
 
-	gbitmap_destroy(battery_bitmap);
-	gbitmap_destroy(temperature_bitmap);
-	gbitmap_destroy(bt_bitmap);
-	
-	window_destroy(window);
+  TextLayer *texts[] = {
+    s_time_layer, s_speed_layer, s_unit_layer, s_battery_layer, s_temperature_layer,
+    s_ride_time_title, s_ride_time_layer, s_distance_title, s_distance_layer, s_top_speed_title, s_top_speed_layer,
+  };
+  for (unsigned i = 0; i < ARRAY_LENGTH(texts); i++) text_layer_destroy(texts[i]);
+  bitmap_layer_destroy(s_battery_icon_layer);
+  bitmap_layer_destroy(s_temperature_icon_layer);
+  bitmap_layer_destroy(s_wheel_icon_layer);
+  gbitmap_destroy(s_battery_icon);
+  gbitmap_destroy(s_temperature_icon);
+  gbitmap_destroy(s_wheel_icon);
+  s_battery_icon = s_temperature_icon = s_wheel_icon = NULL;
+  s_battery_icon_id = s_temperature_icon_id = 0;
+  layer_destroy(s_arc_layer);
+  layer_destroy(s_screen_layers[ScreenGauge]);
+  layer_destroy(s_screen_layers[ScreenDetails]);
+  fonts_unload_custom_font(s_font_large);
+  fonts_unload_custom_font(s_font_medium);
+  fonts_unload_custom_font(s_font_small);
+}
+
+static void init(void) {
+  // Start the protocol first so the window paints persisted settings.
+  wheellog_init((WheelLogHandlers){ .data_changed = data_changed }, NULL);
+
+  s_window = window_create();
+  window_set_background_color(s_window, GColorBlack);
+  window_set_click_config_provider(s_window, click_config_provider);
+  window_set_window_handlers(s_window, (WindowHandlers){ .load = window_load, .unload = window_unload });
+  window_stack_push(s_window, true);
+
+  tick_timer_service_subscribe(MINUTE_UNIT, update_time);
+}
+
+static void deinit(void) {
+  tick_timer_service_unsubscribe();
+  wheellog_deinit();
+  window_destroy(s_window);
 }
 
 int main(void) {
-  handle_init();
+  init();
   app_event_loop();
-  handle_deinit();
+  deinit();
 }

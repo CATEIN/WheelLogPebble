@@ -1,0 +1,17 @@
+{
+  "name": "pebble-wheellog",
+  "author": "WheelLogPebble contributors",
+  "version": "1.0.0",
+  "description": "WheelLog (Android) data protocol for Pebble watch apps: build your own WheelLog watch UI",
+  "files": ["dist.zip"],
+  "keywords": ["pebble-package", "wheellog", "euc", "electric-unicycle"],
+  "dependencies": {},
+  "pebble": {
+    "projectType": "package",
+    "sdkVersion": "3",
+    "targetPlatforms": ["aplite", "basalt", "chalk", "diorite", "emery", "flint", "gabbro"],
+    "resources": {
+      "media": []
+    }
+  }
+}

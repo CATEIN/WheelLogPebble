@@ -1,28 +1,13 @@
 {
     "author": "Kevin Cooper",
-    "dependencies": {},
+    "dependencies": {
+        "pebble-wheellog": "file:pebble-wheellog"
+    },
     "keywords": [],
     "name": "wheellog",
     "pebble": {
         "displayName": "WheelLog",
         "enableMultiJS": true,
-        "messageKeys": [
-            "speed",
-            "battery",
-            "temperature",
-            "fan_state",
-            "bt_state",
-            "vibe_alert",
-            "use_mph",
-            "max_speed",
-            "ride_time",
-            "distance",
-            "top_speed",
-            "ready",
-            "start_app",
-            "play_horn",
-            "displayed_screen"
-        ],
         "projectType": "native",
         "resources": {
             "media": [
@@ -112,7 +97,8 @@
                         "aplite",
                         "basalt",
                         "chalk",
-                        "diorite"
+                        "diorite",
+                        "flint"
                     ],
                     "trackingAdjust": 2,
                     "type": "font"
@@ -125,29 +111,33 @@
                         "basalt",
                         "chalk",
                         "diorite",
-                        "emery"
+                        "emery",
+                        "flint",
+                        "gabbro"
                     ],
                     "trackingAdjust": 1,
                     "type": "font"
                 },
                 {
-                    "characterRegex": "[0-9]",
+                    "characterRegex": "[0-9-]",
                     "file": "fonts/SF Square Head Bold.ttf",
                     "name": "FONT_SQUARE_50",
                     "targetPlatforms": [
                         "aplite",
                         "basalt",
                         "chalk",
-                        "diorite"
+                        "diorite",
+                        "flint"
                     ],
                     "type": "font"
                 },
                 {
-                    "characterRegex": "[0-9]",
+                    "characterRegex": "[0-9-]",
                     "file": "fonts/SF Square Head Bold.ttf",
                     "name": "FONT_SQUARE_70",
                     "targetPlatforms": [
-                        "emery"
+                        "emery",
+                        "gabbro"
                     ],
                     "type": "font"
                 },
@@ -155,7 +145,8 @@
                     "file": "fonts/SF Square Head Bold.ttf",
                     "name": "FONT_SQUARE_25",
                     "targetPlatforms": [
-                        "emery"
+                        "emery",
+                        "gabbro"
                     ],
                     "trackingAdjust": 2,
                     "type": "font"
@@ -168,12 +159,15 @@
             "basalt",
             "chalk",
             "diorite",
-            "emery"
+            "emery",
+            "flint",
+            "gabbro"
         ],
         "uuid": "185c8ae9-7e72-451a-a1c7-8f1e81df9a3d",
         "watchapp": {
             "watchface": false
         }
     },
-    "version": "1.4.0"
+    "version": "2.0.0",
+    "description": "WheelLog watch app for Pebble (companion to WheelLog Android)"
 }
